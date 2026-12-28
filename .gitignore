@@ -1,0 +1,23 @@
+# Build outputs
+build/
+*.o
+*.dSYM/
+*.app/
+*.dmg
+*.zip
+
+# macOS & IDE metadata
+.DS_Store
+.AppleDouble
+.LSOverride
+*.swp
+*~
+.vscode/
+.idea/
+xcuserdata/
+
+# Secrets / local env
+.env
+.env.*
+*.pem
+*.p12
