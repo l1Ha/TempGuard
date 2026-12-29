@@ -208,14 +208,16 @@ final class ThermalController: ObservableObject {
     private var lastAlertTime: Date = .distantPast
     private var notificationAuthorized: Bool = false
 
-    // Critical macOS & interactive shell processes never auto-throttled
+    // Critical macOS & interactive shell/IDE processes never auto-throttled
     private let protectedSystemNames: Set<String> = [
         "TempGuard", "kernel_task", "launchd", "WindowServer", "Finder", "Dock",
         "SystemUIServer", "ControlCenter", "NotificationCenter", "loginwindow",
         "coreaudiod", "bluetoothd", "UserEventAgent", "cfprefsd", "distnoted",
         "pboard", "universalaccessd", "VoiceOver", "CoreServicesUIAgent",
         "Spotlight", "mds", "mds_stores", "Terminal", "iTerm2", "zsh", "bash",
-        "sh", "fish", "sshd", "Activity Monitor", "System Settings", "AudioComponentRegistrar"
+        "sh", "fish", "sshd", "Activity Monitor", "System Settings", "AudioComponentRegistrar",
+        "Antigravity", "Antigravity Helper", "Antigravity Helper (Renderer)",
+        "Antigravity Helper (GPU)", "Antigravity Helper (Plugin)", "language_server"
     ]
 
     var resumeThreshold: Double {
@@ -326,7 +328,7 @@ final class ThermalController: ObservableObject {
             history.removeFirst(history.count - 120)
         }
 
-        let rawProcs = bridge.sampleTopProcesses(withLimit: 24)
+        let rawProcs = bridge.sampleTopProcesses(withLimit: 48)
         evaluateThermalPolicy(currentTemp: monitoredTemp, rawProcs: rawProcs)
         rebuildProcessList(rawProcs: rawProcs)
 
@@ -407,23 +409,23 @@ final class ThermalController: ObservableObject {
                 fireAlertIfNeeded(temp: currentTemp, actionDetail: targetSummaryText("已紧急限流"))
             } else if currentTemp >= preThrottleThreshold {
                 let ratio = (currentTemp - preThrottleThreshold) / max(0.5, (tempLimit - preThrottleThreshold))
-                let pauseTicks = min(9, max(4, Int(round(4.0 + ratio * 5.0))))
+                let pauseTicks = min(9, max(5, Int(round(5.0 + ratio * 4.0))))
                 currentPauseTicksPerTen = pauseTicks
                 status = .throttling(dutyPercent: pauseTicks * 10)
             } else {
                 // Between resumeThreshold and preThrottleThreshold during cooldown
-                currentPauseTicksPerTen = 3
-                status = .throttling(dutyPercent: 30)
+                currentPauseTicksPerTen = 4
+                status = .throttling(dutyPercent: 40)
             }
         }
     }
 
     private func selectThrottleTargets(from rawProcs: [TGProcessSnapshot]) {
-        let maxManaged = 3
+        let maxManaged = 32
         let eligible = rawProcs.filter { proc in
             proc.pid != selfPID &&
             proc.uid == currentUID &&
-            proc.cpuPercent >= 15.0 &&
+            proc.cpuPercent >= 10.0 &&
             !whitelistedNames.contains(proc.name) &&
             !isSystemProtected(name: proc.name, path: proc.executablePath) &&
             manuallyPausedPIDs[proc.pid] == nil
