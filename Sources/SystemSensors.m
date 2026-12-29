@@ -9,7 +9,7 @@
 #import <unistd.h>
 #import <stdatomic.h>
 
-// Private IOHID thermal API declarations (standard on macOS Apple Silicon)
+// Private IOHID thermal API declarations (used for SSD/Battery and fallback)
 typedef struct __IOHIDEvent *IOHIDEventRef;
 typedef struct __IOHIDServiceClient *IOHIDServiceClientRef;
 typedef double IOHIDFloat;
@@ -71,12 +71,12 @@ static void tg_atexit_handler(void) {
     tg_emergency_resume_all_async_safe();
 }
 
-// AppleSMC fallback structures (primarily for Intel Macs)
+// Exact 80-byte AppleSMC struct (arm64 + x86_64 compatible)
 typedef struct {
-    char major;
-    char minor;
-    char build;
-    char reserved[1];
+    uint8_t major;
+    uint8_t minor;
+    uint8_t build;
+    uint8_t reserved[1];
     uint16_t release;
 } TGSMCKeyDataVers;
 
@@ -106,6 +106,8 @@ typedef struct {
     uint8_t bytes[32];
 } TGSMCKeyData;
 
+_Static_assert(sizeof(TGSMCKeyData) == 80, "AppleSMC struct must be exactly 80 bytes");
+
 static uint32_t tg_fourcc(const char *s) {
     return ((uint32_t)(uint8_t)s[0] << 24) |
            ((uint32_t)(uint8_t)s[1] << 16) |
@@ -128,8 +130,22 @@ static uint32_t tg_fourcc(const char *s) {
 @implementation TGPrevProcSample
 @end
 
+@interface TGCachedSMCKey : NSObject
+@property (nonatomic, assign) uint32_t key;
+@property (nonatomic, assign) uint32_t dataType;
+@property (nonatomic, assign) uint32_t dataSize;
+@property (nonatomic, copy) NSString *displayName;
+@property (nonatomic, assign) TGSensorCategory category;
+@end
+
+@implementation TGCachedSMCKey
+@end
+
 @implementation TGSystemMonitorBridge {
     IOHIDEventSystemClientRef _hidClient;
+    io_connect_t _smcConn;
+    NSArray<TGCachedSMCKey *> *_cachedSMCKeys;
+    BOOL _smcHasRealCPUKeys;
     mach_timebase_info_data_t _timebase;
     NSMutableDictionary<NSNumber *, TGPrevProcSample *> *_prevSamples;
     NSLock *_lock;
@@ -151,6 +167,7 @@ static uint32_t tg_fourcc(const char *s) {
         mach_timebase_info(&_timebase);
         _prevSamples = [NSMutableDictionary dictionary];
         _lock = [[NSLock alloc] init];
+        [self setupSMCClient];
         [self setupHIDClient];
     }
     return self;
@@ -158,6 +175,10 @@ static uint32_t tg_fourcc(const char *s) {
 
 - (void)dealloc {
     tg_emergency_resume_all_async_safe();
+    if (_smcConn) {
+        IOServiceClose(_smcConn);
+        _smcConn = 0;
+    }
     if (_hidClient) {
         CFRelease(_hidClient);
         _hidClient = NULL;
@@ -176,6 +197,213 @@ static uint32_t tg_fourcc(const char *s) {
     [_lock unlock];
 }
 
+// MARK: - AppleSMC Setup & Key Discovery (cached once for <0.5ms polling)
+- (BOOL)classifySMCKey:(const char *)ks categoryOut:(TGSensorCategory *)catOut labelOut:(NSString **)labelOut {
+    if (ks[0] != 'T') return NO;
+    // Skip non-sensor / calibration / offset keys
+    if (strncmp(ks, "TCAL", 4) == 0 || strncmp(ks, "Tcal", 4) == 0) return NO;
+
+    // Apple Silicon CPU P-Core (Tp*), E-Core (Te*), CPU Die Composite/Peak (TCM*), Intel CPU (TC0*, TCX*, Tc*)
+    if (ks[1] == 'p') {
+        *catOut = TGSensorCategoryCPU;
+        *labelOut = [NSString stringWithFormat:@"CPU P-Core (%s)", ks];
+        return YES;
+    }
+    if (ks[1] == 'e') {
+        *catOut = TGSensorCategoryCPU;
+        *labelOut = [NSString stringWithFormat:@"CPU E-Core (%s)", ks];
+        return YES;
+    }
+    if (strncmp(ks, "TCMb", 4) == 0) {
+        *catOut = TGSensorCategoryCPU;
+        *labelOut = @"CPU Die Cluster (TCMb)";
+        return YES;
+    }
+    if (strncmp(ks, "TCMz", 4) == 0) {
+        *catOut = TGSensorCategoryCPU;
+        *labelOut = @"CPU Die Peak (TCMz)";
+        return YES;
+    }
+    if ((ks[1] == 'C' && (ks[2] == '0' || ks[2] == 'X' || ks[2] == 'c' || ks[2] == 'M')) ||
+        (ks[1] == 'c' && isdigit((unsigned char)ks[2]))) {
+        *catOut = TGSensorCategoryCPU;
+        *labelOut = [NSString stringWithFormat:@"CPU Core (%s)", ks];
+        return YES;
+    }
+
+    // GPU sensors (Apple Silicon Tg*, Intel TG*)
+    if (ks[1] == 'g' || (ks[1] == 'G' && (ks[2] == '0' || ks[2] == 'D' || ks[2] == 'P'))) {
+        *catOut = TGSensorCategoryGPU;
+        *labelOut = [NSString stringWithFormat:@"GPU Core (%s)", ks];
+        return YES;
+    }
+
+    // SoC / PMU / System sensors (keep representative keys without cluttering)
+    if (strncmp(ks, "TPDX", 4) == 0) {
+        *catOut = TGSensorCategoryOther;
+        *labelOut = @"PMU Die Peak (TPDX)";
+        return YES;
+    }
+    if (strncmp(ks, "TRDX", 4) == 0) {
+        *catOut = TGSensorCategoryOther;
+        *labelOut = @"PMU2 Die Peak (TRDX)";
+        return YES;
+    }
+    if (ks[1] == 's' && ks[2] == '0') {
+        *catOut = TGSensorCategoryOther;
+        *labelOut = [NSString stringWithFormat:@"SoC Sensor (%s)", ks];
+        return YES;
+    }
+    if (ks[1] == 'B' && (ks[2] == '0' || ks[2] == '1' || ks[2] == '2')) {
+        *catOut = TGSensorCategoryBattery;
+        *labelOut = [NSString stringWithFormat:@"Battery (%s)", ks];
+        return YES;
+    }
+    if (ks[1] == 'H' && (ks[2] == '0' || ks[2] == 'N')) {
+        *catOut = TGSensorCategoryStorage;
+        *labelOut = [NSString stringWithFormat:@"Storage (%s)", ks];
+        return YES;
+    }
+    return NO;
+}
+
+- (double)readSMCValueForKey:(uint32_t)key dataType:(uint32_t)dt dataSize:(uint32_t)ds {
+    if (!_smcConn || ds == 0 || ds > 32) return -1.0;
+    TGSMCKeyData inS = {0}, outS = {0};
+    size_t outSize = sizeof(outS);
+    inS.key = key;
+    inS.data8 = 5; // kSMCReadKey
+    inS.keyInfo.dataSize = ds;
+    if (IOConnectCallStructMethod(_smcConn, 2, &inS, sizeof(inS), &outS, &outSize) != KERN_SUCCESS) {
+        return -1.0;
+    }
+    if (dt == tg_fourcc("flt ") && ds == 4) {
+        float f = 0.0f;
+        memcpy(&f, outS.bytes, 4);
+        return (double)f;
+    }
+    if (dt == tg_fourcc("sp78") && ds >= 2) {
+        int16_t raw = (int16_t)(((uint16_t)outS.bytes[0] << 8) | outS.bytes[1]);
+        return raw / 256.0;
+    }
+    return -1.0;
+}
+
+- (void)setupSMCClient {
+    if (_smcConn) {
+        IOServiceClose(_smcConn);
+        _smcConn = 0;
+    }
+    io_service_t smcService = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSMC"));
+    if (!smcService) return;
+
+    io_connect_t conn = 0;
+    kern_return_t kr = IOServiceOpen(smcService, mach_task_self(), 0, &conn);
+    IOObjectRelease(smcService);
+    if (kr != KERN_SUCCESS) return;
+    _smcConn = conn;
+
+    // Enumerate all SMC keys ONCE and cache valid thermal keys
+    TGSMCKeyData inS = {0}, outS = {0};
+    size_t outSize = sizeof(outS);
+    inS.key = tg_fourcc("#KEY");
+    inS.data8 = 9; // kSMCGetKeyInfo
+    if (IOConnectCallStructMethod(_smcConn, 2, &inS, sizeof(inS), &outS, &outSize) != KERN_SUCCESS) {
+        return;
+    }
+    inS.data8 = 5; // kSMCReadKey
+    inS.keyInfo.dataSize = outS.keyInfo.dataSize;
+    outSize = sizeof(outS);
+    if (IOConnectCallStructMethod(_smcConn, 2, &inS, sizeof(inS), &outS, &outSize) != KERN_SUCCESS) {
+        return;
+    }
+    uint32_t totalKeys = ((uint32_t)outS.bytes[0] << 24) |
+                         ((uint32_t)outS.bytes[1] << 16) |
+                         ((uint32_t)outS.bytes[2] << 8)  |
+                         (uint32_t)outS.bytes[3];
+    if (totalKeys == 0 || totalKeys > 10000) return;
+
+    NSMutableArray<TGCachedSMCKey *> *discovered = [NSMutableArray array];
+    BOOL foundCPU = NO;
+
+    for (uint32_t i = 0; i < totalKeys; i++) {
+        memset(&inS, 0, sizeof(inS));
+        memset(&outS, 0, sizeof(outS));
+        inS.data8 = 8; // kSMCGetKeyFromIndex
+        inS.data32 = i;
+        outSize = sizeof(outS);
+        if (IOConnectCallStructMethod(_smcConn, 2, &inS, sizeof(inS), &outS, &outSize) != KERN_SUCCESS) {
+            continue;
+        }
+        uint32_t k = outS.key;
+        char ks[5] = {
+            (char)((k >> 24) & 0xff),
+            (char)((k >> 16) & 0xff),
+            (char)((k >> 8) & 0xff),
+            (char)(k & 0xff),
+            0
+        };
+
+        TGSensorCategory cat = TGSensorCategoryOther;
+        NSString *label = nil;
+        if (![self classifySMCKey:ks categoryOut:&cat labelOut:&label]) {
+            continue;
+        }
+
+        memset(&inS, 0, sizeof(inS));
+        memset(&outS, 0, sizeof(outS));
+        inS.key = k;
+        inS.data8 = 9; // kSMCGetKeyInfo
+        outSize = sizeof(outS);
+        if (IOConnectCallStructMethod(_smcConn, 2, &inS, sizeof(inS), &outS, &outSize) != KERN_SUCCESS) {
+            continue;
+        }
+        uint32_t dt = outS.keyInfo.dataType;
+        uint32_t ds = outS.keyInfo.dataSize;
+        if (dt != tg_fourcc("flt ") && dt != tg_fourcc("sp78")) {
+            continue;
+        }
+
+        double sampleVal = [self readSMCValueForKey:k dataType:dt dataSize:ds];
+        if (!isfinite(sampleVal) || sampleVal < 10.0 || sampleVal > 140.0) {
+            continue;
+        }
+
+        TGCachedSMCKey *entry = [[TGCachedSMCKey alloc] init];
+        entry.key = k;
+        entry.dataType = dt;
+        entry.dataSize = ds;
+        entry.displayName = label;
+        entry.category = cat;
+        [discovered addObject:entry];
+
+        if (cat == TGSensorCategoryCPU) {
+            foundCPU = YES;
+        }
+    }
+
+    _cachedSMCKeys = [discovered copy];
+    _smcHasRealCPUKeys = foundCPU;
+}
+
+- (NSArray<TGSensorReading *> *)readCachedSMCSensors {
+    NSMutableArray<TGSensorReading *> *results = [NSMutableArray array];
+    if (!_smcConn || _cachedSMCKeys.count == 0) return results;
+
+    for (TGCachedSMCKey *entry in _cachedSMCKeys) {
+        double temp = [self readSMCValueForKey:entry.key dataType:entry.dataType dataSize:entry.dataSize];
+        if (!isfinite(temp) || temp < 5.0 || temp > 145.0) continue;
+
+        TGSensorReading *reading = [[TGSensorReading alloc] init];
+        reading.name = entry.displayName;
+        reading.temperature = temp;
+        reading.category = entry.category;
+        [results addObject:reading];
+    }
+    return results;
+}
+
+// MARK: - IOHID Sensors (SSD / Battery / Fallback when SMC lacks CPU keys)
 - (void)setupHIDClient {
     if (_hidClient) {
         CFRelease(_hidClient);
@@ -191,44 +419,55 @@ static uint32_t tg_fourcc(const char *s) {
     }
 }
 
-- (TGSensorCategory)classifySensorName:(NSString *)name {
+- (TGSensorCategory)classifyHIDSensorName:(NSString *)name smcHasCPU:(BOOL)smcHasCPU {
     NSString *lower = [name lowercaseString];
-    if ([lower containsString:@"pmu2 tdie"] || [lower containsString:@"gpu"]) {
-        return TGSensorCategoryGPU;
-    }
-    if ([lower containsString:@"pmu tdie"] ||
-        [lower containsString:@"eacc"] ||
-        [lower containsString:@"pacc"] ||
-        [lower containsString:@"cpu"] ||
-        [lower containsString:@"soc mtr"]) {
-        return TGSensorCategoryCPU;
-    }
     if ([lower containsString:@"battery"] || [lower containsString:@"gas gauge"]) {
         return TGSensorCategoryBattery;
     }
     if ([lower containsString:@"nand"] || [lower containsString:@"ssd"]) {
         return TGSensorCategoryStorage;
     }
+    if (!smcHasCPU) {
+        if ([lower containsString:@"pmu2 tdie"] || [lower containsString:@"gpu"]) {
+            return TGSensorCategoryGPU;
+        }
+        if ([lower containsString:@"pmu tdie"] ||
+            [lower containsString:@"eacc"] ||
+            [lower containsString:@"pacc"] ||
+            [lower containsString:@"cpu"] ||
+            [lower containsString:@"soc mtr"]) {
+            return TGSensorCategoryCPU;
+        }
+    }
     return TGSensorCategoryOther;
 }
 
-- (NSArray<TGSensorReading *> *)readHIDThermalSensors {
+- (NSArray<TGSensorReading *> *)readHIDThermalSensorsWithSMCHasCPU:(BOOL)smcHasCPU {
     NSMutableArray<TGSensorReading *> *results = [NSMutableArray array];
-    if (!_hidClient) {
-        [self setupHIDClient];
-    }
+    if (!_hidClient) [self setupHIDClient];
     if (!_hidClient) return results;
 
     CFArrayRef servicesRef = IOHIDEventSystemClientCopyServices(_hidClient);
     if (!servicesRef) return results;
 
     NSArray *services = (__bridge_transfer NSArray *)servicesRef;
-    NSMutableDictionary<NSString *, NSNumber *> *seenCount = [NSMutableDictionary dictionary];
+    BOOL seenBattery = NO;
 
     for (id svcObj in services) {
         IOHIDServiceClientRef svc = (__bridge IOHIDServiceClientRef)svcObj;
         CFStringRef nameRef = IOHIDServiceClientCopyProperty(svc, CFSTR("Product"));
         NSString *rawName = nameRef ? (__bridge_transfer NSString *)nameRef : @"Unknown";
+        NSString *lower = [rawName lowercaseString];
+
+        TGSensorCategory cat = [self classifyHIDSensorName:rawName smcHasCPU:smcHasCPU];
+        // When SMC already provides exact CPU/GPU core sensors, only pull SSD & Battery from HID
+        if (smcHasCPU && cat != TGSensorCategoryBattery && cat != TGSensorCategoryStorage) {
+            continue;
+        }
+        if (cat == TGSensorCategoryBattery) {
+            if (seenBattery) continue;
+            seenBattery = YES;
+        }
 
         IOHIDEventRef evt = IOHIDServiceClientCopyEvent(svc, kIOHIDEventTypeTemperature, 0, 0);
         if (!evt) continue;
@@ -236,107 +475,44 @@ static uint32_t tg_fourcc(const char *s) {
         double temp = IOHIDEventGetFloatValue(evt, IOHIDEventFieldBase(kIOHIDEventTypeTemperature));
         CFRelease(evt);
 
-        // Filter disconnected / bogus thermal sensors (e.g., -1.55 C or 0.0 C)
-        if (!isfinite(temp) || temp < 5.0 || temp > 145.0) {
-            continue;
-        }
-
-        // Deduplicate repeated names such as multiple "gas gauge battery" entries
-        NSNumber *cnt = seenCount[rawName];
-        NSString *displayName = rawName;
-        if (cnt != nil) {
-            NSInteger nextIdx = cnt.integerValue + 1;
-            seenCount[rawName] = @(nextIdx);
-            if ([[rawName lowercaseString] containsString:@"gas gauge"]) {
-                continue; // keep one battery reading
-            }
-            displayName = [NSString stringWithFormat:@"%@ #%ld", rawName, (long)nextIdx];
-        } else {
-            seenCount[rawName] = @(1);
-        }
+        if (!isfinite(temp) || temp < 5.0 || temp > 145.0) continue;
 
         TGSensorReading *reading = [[TGSensorReading alloc] init];
-        reading.name = displayName;
+        reading.name = [lower containsString:@"gas gauge"] ? @"Battery (HID)" : rawName;
         reading.temperature = temp;
-        reading.category = [self classifySensorName:rawName];
+        reading.category = cat;
         [results addObject:reading];
     }
 
     return results;
 }
 
-- (NSArray<TGSensorReading *> *)readSMCFallbackSensors {
-    NSMutableArray<TGSensorReading *> *results = [NSMutableArray array];
-    io_service_t smcService = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSMC"));
-    if (!smcService) return results;
-
-    io_connect_t conn = 0;
-    kern_return_t kr = IOServiceOpen(smcService, mach_task_self(), 0, &conn);
-    IOObjectRelease(smcService);
-    if (kr != KERN_SUCCESS) return results;
-
-    const char *keys[] = {"TC0P", "TC0D", "TC0E", "TC0F", "TCXC", "Tp01", "Tp09", "Tp0T", "Te05"};
-    const char *labels[] = {"CPU Proximity", "CPU Die", "CPU Core E", "CPU Core F", "CPU PECI", "CPU Core 1", "CPU Core 2", "CPU Core 3", "CPU Eff Core"};
-    size_t keyCount = sizeof(keys) / sizeof(keys[0]);
-
-    for (size_t i = 0; i < keyCount; i++) {
-        TGSMCKeyData inS = {0}, outS = {0};
-        size_t outSize = sizeof(outS);
-        inS.key = tg_fourcc(keys[i]);
-        inS.data8 = 9; // kSMCGetKeyInfo
-        if (IOConnectCallStructMethod(conn, 2, &inS, sizeof(inS), &outS, &outSize) != KERN_SUCCESS) {
-            continue;
-        }
-        uint32_t dataType = outS.keyInfo.dataType;
-        uint32_t dataSize = outS.keyInfo.dataSize;
-        if (dataSize == 0) continue;
-
-        inS.data8 = 5; // kSMCReadKey
-        inS.keyInfo.dataSize = dataSize;
-        outSize = sizeof(outS);
-        if (IOConnectCallStructMethod(conn, 2, &inS, sizeof(inS), &outS, &outSize) != KERN_SUCCESS) {
-            continue;
-        }
-
-        double temp = -1.0;
-        if (dataType == tg_fourcc("sp78") && dataSize >= 2) {
-            int16_t raw = (int16_t)(((uint16_t)outS.bytes[0] << 8) | outS.bytes[1]);
-            temp = raw / 256.0;
-        } else if (dataType == tg_fourcc("flt ") && dataSize >= 4) {
-            float f = 0.0f;
-            memcpy(&f, outS.bytes, 4);
-            temp = (double)f;
-        }
-
-        if (isfinite(temp) && temp >= 5.0 && temp <= 145.0) {
-            TGSensorReading *reading = [[TGSensorReading alloc] init];
-            reading.name = [NSString stringWithUTF8String:labels[i]];
-            reading.temperature = temp;
-            reading.category = TGSensorCategoryCPU;
-            [results addObject:reading];
-        }
-    }
-
-    IOServiceClose(conn);
-    return results;
-}
-
 - (NSArray<TGSensorReading *> *)readAllTemperatureSensors {
     [_lock lock];
-    NSArray<TGSensorReading *> *readings = [self readHIDThermalSensors];
-    if (readings.count == 0) {
-        readings = [self readSMCFallbackSensors];
+    NSMutableArray<TGSensorReading *> *combined = [NSMutableArray array];
+    NSArray<TGSensorReading *> *smcReadings = [self readCachedSMCSensors];
+    [combined addObjectsFromArray:smcReadings];
+
+    BOOL hasCPU = NO;
+    for (TGSensorReading *r in smcReadings) {
+        if (r.category == TGSensorCategoryCPU) { hasCPU = YES; break; }
     }
+    NSArray<TGSensorReading *> *hidReadings = [self readHIDThermalSensorsWithSMCHasCPU:hasCPU];
+    [combined addObjectsFromArray:hidReadings];
     [_lock unlock];
 
-    return [readings sortedArrayUsingComparator:^NSComparisonResult(TGSensorReading *a, TGSensorReading *b) {
+    return [combined sortedArrayUsingComparator:^NSComparisonResult(TGSensorReading *a, TGSensorReading *b) {
         if (a.category != b.category) {
             return a.category < b.category ? NSOrderedAscending : NSOrderedDescending;
+        }
+        if (a.temperature != b.temperature) {
+            return a.temperature > b.temperature ? NSOrderedAscending : NSOrderedDescending;
         }
         return [a.name localizedStandardCompare:b.name];
     }];
 }
 
+// MARK: - Process Sampling & Safe Control
 - (uint64_t)nowMonotonicNs {
     uint64_t ticks = mach_absolute_time();
     return (uint64_t)(((__uint128_t)ticks * _timebase.numer) / _timebase.denom);
@@ -389,7 +565,7 @@ static uint32_t tg_fourcc(const char *s) {
             uint64_t deltaTicks = totalTicks - prev.totalCpuTicks;
             uint64_t deltaCpuNs = (uint64_t)(((__uint128_t)deltaTicks * _timebase.numer) / _timebase.denom);
             uint64_t deltaWallNs = nowNs - prev.wallTimeNs;
-            if (deltaWallNs > 50000000ULL) { // >= 50ms window
+            if (deltaWallNs > 50000000ULL) {
                 cpuPct = ((double)deltaCpuNs / (double)deltaWallNs) * 100.0;
             }
         }
@@ -401,7 +577,6 @@ static uint32_t tg_fourcc(const char *s) {
         _prevSamples[pidKey] = nextSample;
 
         BOOL isStopped = (bsdInfo.pbi_status == SSTOP);
-        // Keep processes with meaningful CPU usage or currently stopped
         if (cpuPct < 0.5 && !isStopped) continue;
 
         char pathBuf[PROC_PIDPATHINFO_MAXSIZE];
@@ -416,7 +591,6 @@ static uint32_t tg_fourcc(const char *s) {
             procName = [NSString stringWithUTF8String:bsdInfo.pbi_comm];
         }
         if (execPath.length > 0 && procName.length >= 15) {
-            // pbi_name / pbi_comm can be truncated; use lastPathComponent if cleaner
             NSString *lastComp = execPath.lastPathComponent;
             if (lastComp.length > 0) procName = lastComp;
         }
@@ -435,7 +609,6 @@ static uint32_t tg_fourcc(const char *s) {
 
     free(pids);
 
-    // Prune exited PIDs from sample cache
     NSArray<NSNumber *> *allKeys = [_prevSamples allKeys];
     for (NSNumber *k in allKeys) {
         if (![alivePids containsObject:k]) {
